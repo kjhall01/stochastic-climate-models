@@ -5,3 +5,10 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "asnn"
 version = "0.0.0"
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.24",
+    "torch>=2.2",
+    "xarray>=2024.3",
+    "xtorch-dataarray[netcdf] @ git+https://github.com/kjhall01/xtorch.git@45206624e9331087c2e2ac76c48b758317156ab7",
+]

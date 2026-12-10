@@ -218,17 +218,18 @@ class NeuralStochasticClimateModel(nn.Module):
         """Sum weighted squared errors over PCs, then average over samples."""
         return ((prediction - target).square() * self.pc_weights).sum(dim=-1).mean()
 
-    def _epoch(self, loader, optimizer=None):
+    def _epoch(self, loader, optimizer=None, loss_fn=None):
         training = optimizer is not None
         self.train(training)
 
         if training:
             optimizer.zero_grad()
 
+        loss_fn = self.weighted_mse if loss_fn is None else loss_fn
         epoch_mse = 0.0
         with torch.set_grad_enabled(training):
             for t0, t1 in loader:
-                mse = self.weighted_mse(self(t0), t1)
+                mse = loss_fn(self(t0), t1)
                 batch_fraction = len(t0) / len(loader.dataset)
 
                 if training:
@@ -267,6 +268,13 @@ class NeuralStochasticClimateModel(nn.Module):
             train = self.fit_preprocessing(train_data)
             val = self.transform(val_data)
 
+        return self.fit_one_step_pcs(train, val, epochs=epochs, lr=lr, wd=wd, batch_size=batch_size)
+
+    def fit_one_step_pcs(self, train, val, *, epochs=3000, lr=1e-4, wd=1e-4,
+                         batch_size=16, loss_fn=None):
+        """Fit on preprocessed PCs, select on validation, and fit the stochastic kicks."""
+        if epochs < 1:
+            raise ValueError("epochs must be at least 1")
         train_loader = DataLoader(TimeWindowDataset(train, 1), batch_size, shuffle=True)
         val_loader = DataLoader(TimeWindowDataset(val, 1), batch_size)
         optimizer = AdamW(self.predictor.parameters(), lr=lr, weight_decay=wd)
@@ -276,8 +284,8 @@ class NeuralStochasticClimateModel(nn.Module):
         best_state = None
 
         for epoch in range(1, epochs + 1):
-            train_loss = self._epoch(train_loader, optimizer)
-            val_loss = self._epoch(val_loader)
+            train_loss = self._epoch(train_loader, optimizer, loss_fn)
+            val_loss = self._epoch(val_loader, loss_fn=loss_fn)
             self.train_losses.append(train_loss)
             self.val_losses.append(val_loss)
 
@@ -287,7 +295,7 @@ class NeuralStochasticClimateModel(nn.Module):
 
             print(
                 f"{datetime.now()} | Epoch {epoch} | "
-                f"train weighted mse: {train_loss:.4f} | val weighted mse: {val_loss:.4f}"
+                f"train mse: {train_loss:.4f} | val mse: {val_loss:.4f}"
             )
 
         if best_state is None:
@@ -329,7 +337,7 @@ class NeuralStochasticClimateModel(nn.Module):
         self.kick_factor = factor.to(pcs)
         return self.error_cov
 
-    def sample_kick(self, pcs, target_month=None):
+    def sample_kick(self, pcs, target_month=None, *, generator=None):
         """Draw an independent joint Gaussian kick for each row of pcs."""
         if self.kick_factor is None:
             raise RuntimeError("Call fit_error_covariance first")
@@ -341,7 +349,8 @@ class NeuralStochasticClimateModel(nn.Module):
                 raise ValueError("Pass the forecast target month as an integer from 1 to 12")
             factor = self.kick_factor[target_month - 1]
 
-        return torch.randn_like(pcs) @ factor.T
+        noise = torch.randn(pcs.shape, dtype=pcs.dtype, device=pcs.device, generator=generator)
+        return noise @ factor.T
 
 
     def rollout(
@@ -353,6 +362,7 @@ class NeuralStochasticClimateModel(nn.Module):
         start_month=None,
         return_fields=True,
         indices=None,
+        generator=None,
     ):
         """
         x0: standardized PC state [pc] or batch of states [member, pc].
@@ -383,7 +393,7 @@ class NeuralStochasticClimateModel(nn.Module):
                 target_month = None
                 if start_month is not None:
                     target_month = (start_month - 1 + lead) % 12 + 1
-                x = x + self.sample_kick(x, target_month=target_month)
+                x = x + self.sample_kick(x, target_month=target_month, generator=generator)
             states.append(x)
 
         pcs = torch.stack(states, dim=-2)

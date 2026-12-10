@@ -1,83 +1,40 @@
-import asnn 
-import xarray as xr 
-from torch.optim import AdamW 
-from torch.utils.data import DataLoader
-import torch 
-import pandas as pd 
-from copy import deepcopy
+import argparse
 
-EPOCHS = 3000
-LR = 1e-4 
-WD = 1e-4 
-BATCH_SIZE = 16
+import torch
+import xarray as xr
+
+from asnn.nino34 import fit_nino34_distribution
+from asnn.nscm import Field, NSCMConfig, NeuralStochasticClimateModel
 
 
-da = xr.open_dataset("/Users/kylehall/Desktop/Data/era5/era5.sst.pacific.1x1.1940-2023.nc").sst
-train_da = da.sel(time=slice(None, "2014-12-31"))
-val_da = da.sel(time=slice("2015-01-01", None))
-
-train_clim = train_da.groupby('time.month').mean()
-train_anom = train_da.groupby('time.month') - train_clim
-val_anom = val_da.groupby('time.month') - train_clim 
-
-pca = asnn.PCA()
-pca.fit(train_anom)
-
-train_pcs = pca.transform(train_anom)
-val_pcs = pca.transform(val_anom)
-
-train_pcs_mean, train_pcs_std = train_pcs.mean(dim=0, keepdim=True), train_pcs.std(dim=0, keepdim=True)
-train_pcs_scaled = (train_pcs - train_pcs_mean) / train_pcs_std 
-val_pcs_scaled = (val_pcs - train_pcs_mean) / train_pcs_std 
-
-train_dataset = asnn.TimeWindowDataset(train_pcs_scaled, 1)
-train_dataloader = DataLoader(train_dataset, batch_size=BATCH_SIZE, shuffle=True)
-
-val_dataset = asnn.TimeWindowDataset(val_pcs_scaled, 1)
-val_dataloader = DataLoader(val_dataset, batch_size=BATCH_SIZE, shuffle=True)
+DEFAULT_SST = "/Users/kylehall/Desktop/Data/era5/era5.sst.pacific.1x1.1940-2023.nc"
 
 
-nn = asnn.NN(input_features=5, output_features=5)
+def train(sst_file=DEFAULT_SST, *, one_step_epochs=3000, rollout_epochs=100,
+          members=8, rollout_lr=1e-5):
+    cfg = NSCMConfig(fields=(Field("sst", sst_file, 5),))
+    model = NeuralStochasticClimateModel(cfg)
+    with xr.open_dataset(sst_file) as ds:
+        train_sst = ds.sst.sel(time=slice(None, cfg.train_end))
+        val_sst = ds.sst.sel(time=slice(cfg.val_start, None))
+        train_pcs = model.fit_preprocessing(train_sst)
+        val_pcs = model.transform(val_sst)
+
+        # Preserve the original script's equal-PC one-step MSE.
+        model.fit_one_step_pcs(train_pcs, val_pcs, epochs=one_step_epochs,
+                               loss_fn=torch.nn.functional.mse_loss)
+        model.rollout_history = fit_nino34_distribution(
+            model, train_pcs, train_sst, val_pcs, val_sst,
+            steps=30 * 12, members=members, epochs=rollout_epochs, lr=rollout_lr,
+        )
+    return model
 
 
-optimizer = AdamW(nn.parameters(), lr=LR, weight_decay=WD)
-
-## Start with one-step training 
-best_loss = float("inf")
-train_losses, val_losses = [], []
-for epoch in range(EPOCHS):
-    nn.train() 
-    train_loss, train_samples = 0.0, 0
-    for t0, t1 in train_dataloader:
-        t1_hat = nn.forward(t0)
-        mse = (t1_hat - t1).square().mean()
-        mse.backward()
-        train_loss += ( mse.detach().cpu().numpy() * t0.shape[0] )
-        train_samples += t0.shape[0]
-
-    optimizer.step() 
-    train_loss = train_loss / train_samples 
-    train_losses.append(train_loss)
-
-    nn.eval()
-    val_loss, val_samples = 0.0, 0
-    with torch.no_grad():
-        for t0, t1 in val_dataloader:
-            t1_hat = nn.forward(t0)
-            mse = (t1_hat - t1).square().mean()
-            val_loss += ( mse.detach().cpu().numpy() * t0.shape[0] )
-            val_samples += t0.shape[0]
-    val_loss = val_loss / val_samples 
-    val_losses.append(val_loss)
-
-    if val_loss < best_loss:
-        best_loss, best_state = val_loss, deepcopy(nn.state_dict())
-
-    print(f"{pd.Timestamp.now()} | Epoch {epoch+1:>02f} | train mse: {train_loss:>0.02f} | val mse: {val_loss:>0.02f}")
-
-# restore best checkpoint
-print("Best Val Loss: ", best_loss)
-nn.load_state_dict(best_state)
-
-
-
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Train the one-step NSCM, then match the Niño3.4 distribution.")
+    parser.add_argument("--sst-file", default=DEFAULT_SST)
+    parser.add_argument("--one-step-epochs", type=int, default=3000)
+    parser.add_argument("--rollout-epochs", type=int, default=100)
+    parser.add_argument("--members", type=int, default=8)
+    parser.add_argument("--rollout-lr", type=float, default=1e-5)
+    train(**vars(parser.parse_args()))
