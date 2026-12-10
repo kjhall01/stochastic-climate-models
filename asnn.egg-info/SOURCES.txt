@@ -1,0 +1,9 @@
+pyproject.toml
+asnn/__init__.py
+asnn/data.py
+asnn/nn.py
+asnn/pca.py
+asnn.egg-info/PKG-INFO
+asnn.egg-info/SOURCES.txt
+asnn.egg-info/dependency_links.txt
+asnn.egg-info/top_level.txt
