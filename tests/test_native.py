@@ -4,8 +4,8 @@ import torch
 import xtorch as xt
 
 from asnn import NN, PCA
-from asnn.nino34 import nino34_weights, observed_index, wasserstein_1d
-from asnn.nscm import Field, NSCMConfig, NeuralStochasticClimateModel
+from scripts.main import nino34_weights, observed_index, wasserstein_1d
+from asnn.nscm import Field, FieldDecoder, NSCMConfig, NeuralStochasticClimateModel
 
 
 def climate_field():
@@ -48,7 +48,18 @@ def test_joint_pcs_regional_projection_and_rollout_gradients():
     sst = climate_field()
     cfg = NSCMConfig((Field("sst", "", 6), Field("wind", "", 2)))
     model = NeuralStochasticClimateModel(cfg)
-    joint = model.fit_preprocessing({"sst": sst, "wind": sst * 2})
+    climatology = sst.groupby("time.month").mean("time")
+    anom = sst.groupby("time.month") - climatology
+    sst_pca, wind_pca = PCA(6).fit(anom), PCA(2).fit(anom * 2)
+
+    def project(anomalies):
+        return model.join_pcs({"sst": sst_pca.transform(anomalies),
+                               "wind": wind_pca.transform(anomalies * 2)})
+
+    raw = project(anom)
+    for name, field in (("sst", anom), ("wind", anom * 2)):
+        model.decoders[name] = FieldDecoder(raw.isel(pc=model.pc_slices[name]), field)
+    joint = model.fit_pc_scaling(raw)
     assert joint.dims == ("time", "pc")
     assert joint.coords["pc"].values.tolist() == [*(f"sst:{i}" for i in range(1, 7)), "wind:1", "wind:2"]
     torch.testing.assert_close(model.pc_weights[:6].sum(), torch.tensor(0.5))
@@ -58,7 +69,7 @@ def test_joint_pcs_regional_projection_and_rollout_gradients():
     cov = model.fit_error_covariance(joint.transpose("pc", "time"), months)
     assert cov.dims == ("group", "pc", "pc_to") and cov.shape == (12, 8, 8)
     query = sst.isel(time=slice(12, 14)).clone().requires_grad_()
-    pcs = model.transform({"sst": query, "wind": query * 2})
+    pcs = model.standardize(project(query.groupby("time.month") - climatology))
     starts = pcs.rename({"time": "member"}).assign_coords(member=["A", "B"])
     weights = nino34_weights(model.decoders["sst"])
     result = model.rollout(starts.transpose("pc", "member"), 360, start_month=6,
@@ -74,7 +85,7 @@ def test_joint_pcs_regional_projection_and_rollout_gradients():
     g2 = torch.autograd.grad(index.mean().data, grad_args, retain_graph=True)
     for a, b in zip(g1, g2):
         torch.testing.assert_close(a, b)
-    obs = observed_index(sst, model.climatologies["sst"], weights)
+    obs = observed_index(anom, weights)
     loss = wasserstein_1d(index.isel(lead=slice(1, None)), obs)
     assert loss.dims == ()
     loss.backward()
@@ -90,7 +101,10 @@ def test_joint_pcs_regional_projection_and_rollout_gradients():
 def test_native_and_tensor_forecasts_match_with_identical_noise():
     sst = climate_field()
     model = NeuralStochasticClimateModel(NSCMConfig((Field("sst", "", 5),)))
-    states = model.fit_preprocessing(sst)
+    pca = PCA(5).fit(sst)
+    raw = model.join_pcs({"sst": pca.transform(sst)})
+    model.decoders["sst"] = FieldDecoder(raw, sst)
+    states = model.fit_pc_scaling(raw)
     model.fit_error_covariance(states)
     state = states.isel(time=7, drop=True)
     weights = nino34_weights(model.decoders["sst"])
@@ -101,11 +115,11 @@ def test_native_and_tensor_forecasts_match_with_identical_noise():
     torch.testing.assert_close(a["pcs"].data, b["pcs"])
     torch.testing.assert_close(a["fields"]["sst"].data, b["fields"]["sst"], equal_nan=True)
     torch.testing.assert_close(a["indices"]["nino34"].data, b["indices"]["nino34"])
-    scores = model.pcas["sst"].transform(sst.to_xarray())
+    scores = pca.transform(sst.to_xarray())
     assert isinstance(scores, torch.Tensor)
-    legacy = model.pcas["sst"].transform(sst.to_xarray(), return_xr=True)
+    legacy = pca.transform(sst.to_xarray(), return_xr=True)
     assert legacy.dims == ("time", "mode")
-    assert model.pcas["sst"].inverse_transform(legacy).shape == (84, 14)
+    assert pca.inverse_transform(legacy).shape == (84, 14)
 
 
 def test_predictor_accepts_permuted_pc_axis():
@@ -117,13 +131,11 @@ def test_predictor_accepts_permuted_pc_axis():
     torch.testing.assert_close(out.isel(lead=2).data, net(net(x.data.T)))
 
 
-def test_file_entry_points(tmp_path):
-    from scripts.main import train
-
-    path = str(tmp_path / "sst.nc")
-    climate_field().to_netcdf(path)
-    model = train(path, one_step_epochs=1, rollout_epochs=1, members=2)
-    assert isinstance(model.climatologies["sst"], xt.DataArray)
-    assert len(model.rollout_history["val_w1"]) == 1
-    model.fit_one_step(epochs=1)
-    assert model.error_cov.shape == (1, 5, 5)
+def test_joint_scores_reject_missing_or_mismatched_months():
+    sst = climate_field()
+    scores = PCA(2).fit(sst).transform(sst)
+    model = NeuralStochasticClimateModel(NSCMConfig((Field("sst", "", 2), Field("wind", "", 2))))
+    with pytest.raises(ValueError, match="different months"):
+        model.join_pcs({"sst": scores, "wind": scores.isel(time=slice(1, None))})
+    with pytest.raises(ValueError, match="consecutive"):
+        model.join_pcs({"sst": scores.isel(time=slice(None, None, 2)), "wind": scores})

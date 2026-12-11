@@ -1,10 +1,16 @@
+import runpy
+import sys
+from pathlib import Path
+
 import numpy as np
 import pytest
 import torch
 import xarray as xr
+import xtorch as xt
 
-from asnn.nino34 import fit_nino34_distribution, nino34_weights, observed_index, wasserstein_1d
-from asnn.nscm import Field, NSCMConfig, NeuralStochasticClimateModel
+from scripts.main import nino34_weights, observed_index, wasserstein_1d
+from asnn import PCA
+from asnn.nscm import FieldDecoder, NeuralStochasticClimateModel
 
 
 def test_wasserstein_unequal_sample_counts_and_gradient():
@@ -32,47 +38,49 @@ def test_region_mask_and_training_climatology(east):
     sst = monthly_sst()
     if east:
         sst = sst.assign_coords(longitude=sst.longitude % 360)
-    model = NeuralStochasticClimateModel(NSCMConfig((Field("sst", "", 5),)))
-    model.fit_preprocessing(sst)
-    weights = nino34_weights(model.decoders["sst"])
+    sst = xt.DataArray.from_xarray(sst)
+    climatology = sst.groupby("time.month").mean("time")
+    anom = sst.groupby("time.month") - climatology
+    pca = PCA(5).fit(anom)
+    weights = nino34_weights(FieldDecoder(pca.transform(anom).rename({"mode": "pc"}), anom))
     c = np.cos(np.deg2rad(5.))
     np.testing.assert_allclose(weights.data, [[0, c, c, 0], [1, 1, 1, 0], [0, 0, 0, 0]])
-    climatology = model.climatologies["sst"]
-    obs = observed_index(sst + 3, climatology, weights)
+    obs = observed_index(anom + 3, weights)
     assert abs(obs.mean().item() - 3) < 1e-6
 
 
-def test_360_month_finetuning_and_checkpoint(monkeypatch):
-    sst = monthly_sst()
-    train_sst, val_sst = sst.isel(time=slice(None, -12)), sst.isel(time=slice(-12, None))
-    model = NeuralStochasticClimateModel(NSCMConfig((Field("sst", "", 5),)))
-    train = model.fit_preprocessing(train_sst)
-    val = model.transform(val_sst)
-    model.fit_one_step_pcs(train, val, epochs=1)
-    factor = model.kick_factor.clone()
-    states, forecasts, one_step = [], [], model.rollout
+def test_360_month_finetuning_and_checkpoint(tmp_path, monkeypatch):
+    path = str(tmp_path / "sst.nc")
+    monthly_sst().to_netcdf(path)
+    states, forecasts, factors = [], [], []
+    rollout = NeuralStochasticClimateModel.rollout
 
-    def capture(x, steps, **kwargs):
+    def capture(model, x, steps, **kwargs):
         assert steps == 360 and kwargs["return_fields"] is False
-        result = one_step(x, steps, **kwargs)
+        result = rollout(model, x, steps, **kwargs)
         index = result["indices"]["nino34"]
         assert index.shape == (3, 361)
         if not torch.is_grad_enabled():
             states.append([p.detach().clone() for p in model.predictor.parameters()])
-            forecasts.append(index[:, 1:])
+            forecasts.append(index.isel(lead=slice(1, None)))
+            factors.append(model.kick_factor.clone())
         return result
 
-    monkeypatch.setattr(model, "rollout", capture)
-    history = fit_nino34_distribution(model, train, train_sst, val, val_sst,
-                                      members=3, epochs=2, lr=1e-4)
+    monkeypatch.setattr(NeuralStochasticClimateModel, "rollout", capture)
+    script = Path(__file__).resolve().parents[1] / "scripts" / "main.py"
+    monkeypatch.setattr(sys, "argv", [str(script), "--sst-file", path, "--one-step-epochs", "1",
+                                     "--rollout-epochs", "2", "--members", "3", "--rollout-lr", "1e-4"])
+    run = runpy.run_path(str(script), run_name="__main__")
+    model = run["model"]
+    assert isinstance(run["pca"], PCA)
+    assert len(run["train_losses"]) == 1 and len(run["train_w1"]) == 2
     # Fixed validation noise makes the one-step checkpoint comparable to later epochs.
-    target = observed_index(val_sst, model.climatologies["sst"], nino34_weights(model.decoders["sst"]))
-    target = target.data.to(val)
-    scores = [wasserstein_1d(forecast, target).item() for forecast in forecasts]
-    assert scores == pytest.approx([history["baseline_val_w1"], *history["val_w1"]])
+    scores = [wasserstein_1d(forecast, run["val_index"]).item() for forecast in forecasts]
+    assert scores == pytest.approx([run["baseline_w1"], *run["val_w1"]])
     best = int(np.argmin(scores))
-    assert history["best_epoch"] == best
+    assert run["best_rollout_epoch"] == best
     assert any(not torch.equal(a, b) for a, b in zip(states[0], states[1]))
     for actual, expected in zip(model.predictor.parameters(), states[best]):
         torch.testing.assert_close(actual, expected)
-    torch.testing.assert_close(model.kick_factor, factor)
+    for factor in factors:
+        torch.testing.assert_close(model.kick_factor, factor)

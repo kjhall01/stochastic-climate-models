@@ -1,36 +1,36 @@
 # Neural stochastic climate model
 
-Install the package and run the two-stage monthly SST experiment.
+Edit the SST path, split dates, and hyperparameters at the top of `scripts/main.py`, then run the experiment.
 
 ```bash
 python -m pip install -e .
-python scripts/main.py --sst-file /path/to/monthly_sst.nc
+python scripts/main.py
 ```
 
-The script fits a one-month predictor in standardized PC space, estimates its residual covariance, and fine-tunes it with eight 30-year stochastic rollouts per epoch. The rollout loss is the empirical Wasserstein-1 distance between the observed and simulated monthly Niño3.4 SST anomalies. The validation score uses fixed initial states and kicks and can select the original one-step checkpoint.
+You can also override the data path and epoch counts from the command line. Use `python -i` to inspect the fitted PCA, the final model, and the loss histories after training.
 
-## Working with labeled fields
+```bash
+python -i scripts/main.py --sst-file /path/to/monthly_sst.nc
+```
 
-The fitted model accepts `xtorch.DataArray` inputs. PCs carry a `time` dimension and a `pc` dimension with labels such as `sst:1`. A multi-field model accepts a mapping of field names to arrays on their own grids, with one sample per common calendar month.
+The script fits the monthly climatology and an independent `asnn.PCA` on training SST. It projects both periods onto those EOFs and uses the training PC scale throughout. The first training loop fits the one-month predictor by MSE and restores the best validation weights before estimating residual kick covariance. The second loop fine-tunes the predictor using the empirical Wasserstein-1 distance between observed monthly Niño3.4 anomalies and eight 30-year stochastic rollouts. The validation ensemble reuses the same initial states and noise and includes the one-step checkpoint as a candidate.
+
+## Working with the fitted model
+
+In the interactive session, `pca`, `climatology`, `model`, `val_pcs`, and `weights` are available directly. To project another period, use the fitted PCA and pass its scores to the NSCM.
 
 ```python
-import xtorch as xt
-from asnn.nino34 import nino34_weights
-from scripts.main import train
-
-path = "/path/to/monthly_sst.nc"
-model = train(path)
-with xt.open_dataset(path) as ds:
-    pcs = model.transform(ds["sst"])
+anomalies = val_sst.groupby("time.month") - climatology
+scores = pca.transform(anomalies)
+pcs = model.standardize(model.join_pcs({"sst": scores}))
 
 x0 = pcs.isel(time=-1, drop=True).detach().requires_grad_()
-weights = nino34_weights(model.decoders["sst"])
 out = model.rollout(x0, 360, indices={"nino34": ("sst", weights)}, return_fields=False)
 index = out["indices"]["nino34"]        # (lead,), including the initial state at lead 0
 index.isel(lead=6).backward()
-sensitivity = x0.grad                  # (pc,), with the original field and mode labels
+sensitivity = x0.grad                  # (pc,), with field and mode labels
 ```
 
-With a `member` dimension on the initial state, the index has dimensions `(member, lead)`. Set `return_fields=True` to also decode gridded physical anomalies. The direct regional projection and the weighted mean of decoded maps give the same index and gradients.
+For multiple fields, fit a separate PCA per field and pass the dictionary of labeled score arrays to `model.join_pcs(...)`. Each field can have its own spatial grid and number of modes. Call `model.fit_pc_scaling(...)` on the joint training scores. To decode physical maps or regional means, attach a `FieldDecoder` for each desired field using its raw training PC block and gridded anomalies, as in the SST script.
 
-NetCDF reading, climatologies, EOF projections and diagnostics use xtorch. PyTorch handles dense linear algebra, minibatch collation, the neural network and its optimizer. The monthly recurrence stacks tensors and attaches coordinates once per trajectory. Existing xarray inputs to PCA and NSCM preprocessing still produce tensor PC scores, and tensor initial states still produce tensor rollouts.
+With a `member` dimension on the initial state, the index has dimensions `(member, lead)`. Set `return_fields=True` to also decode gridded anomalies. The direct regional projection and the weighted mean of decoded maps give the same index and gradients.
