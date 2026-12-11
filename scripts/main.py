@@ -49,13 +49,28 @@ def nino34_weights(decoder):
     """Cosine-latitude weights on valid SST cells in 5°S–5°N, 170°W–120°W."""
     valid = decoder.valid_mask()
     # Geographic coordinates are static. Build the small mask on CPU, then move it once.
-    lat = xt.DataArray.from_xarray(valid.coords["latitude"])
-    lon = xt.DataArray.from_xarray(valid.coords["longitude"]) % 360
-    box = (abs(lat) <= 5) & (lon >= 190) & (lon <= 240)
+    lat_coord, lon_coord = valid.coords["latitude"], valid.coords["longitude"]
+    lat = xt.DataArray.from_xarray(lat_coord, dtype=torch.float64)
+    # Convert before taking the remainder: 360 overflows an 8-bit coordinate.
+    lon = xt.DataArray.from_xarray(lon_coord, dtype=torch.float64)
+    east = lon % 360
+    box = (abs(lat) <= 5) & (east >= 190) & (east <= 240)
+    candidates = int(box.data.sum())
+    if candidates == 0:
+        raise ValueError(
+            "No grid-cell centers in Niño3.4 (5°S–5°N, 170°W–120°W / 190°E–240°E). "
+            f"File latitude {lat.data.min().item():g}..{lat.data.max().item():g} "
+            f"({lat_coord.attrs.get('units', 'units unspecified')}), "
+            f"longitude {lon.data.min().item():g}..{lon.data.max().item():g} "
+            f"({lon_coord.attrs.get('units', 'units unspecified')})."
+        )
     area = torch.cos(torch.deg2rad(lat)).where(box, 0).to(decoder.basis)
     weights = area.where(valid, 0).transpose(*decoder.dims)
     if not (weights.data > 0).any():
-        raise ValueError("No valid SST cells in the Niño3.4 region")
+        raise ValueError(
+            f"Niño3.4 contains {candidates} grid-cell centers, but 0 have finite SST "
+            "anomalies in every training month. Check missing values in the training SST."
+        )
     return weights
 
 
@@ -137,6 +152,14 @@ if __name__ == "__main__":
     train_pcs = model.fit_pc_scaling(train_raw)
     val_pcs = model.standardize(val_raw)
 
+    # Check the index coverage before spending time on one-step training.
+    weights = nino34_weights(model.decoders["sst"])
+    train_index = observed_index(train_anom, weights).to(train_pcs.data)
+    val_index = observed_index(val_anom, weights).to(val_pcs.data)
+    for array in (train_pcs, val_pcs, train_index, val_index):
+        if not torch.isfinite(array.data).all():
+            raise ValueError("Each month needs finite PCs and an observed Niño3.4 index")
+
     # Stage 1. Fit the one-month predictor and keep its best validation weights in memory.
     train_loader = DataLoader(TimeWindowDataset(train_pcs, 1), batch_size=BATCH_SIZE, shuffle=True)
     val_loader = DataLoader(TimeWindowDataset(val_pcs, 1), batch_size=BATCH_SIZE)
@@ -157,13 +180,6 @@ if __name__ == "__main__":
     model.fit_error_covariance(train_pcs)
 
     # Stage 2. Keep the kicks fixed and fine-tune the predictor on 30-year Niño3.4 distributions.
-    weights = nino34_weights(model.decoders["sst"])
-    train_index = observed_index(train_anom, weights).to(train_pcs.data)
-    val_index = observed_index(val_anom, weights).to(val_pcs.data)
-    for array in (train_pcs, val_pcs, train_index, val_index):
-        if not torch.isfinite(array.data).all():
-            raise ValueError("Each month needs finite PCs and an observed Niño3.4 index")
-
     @torch.no_grad()
     def validation_w1():
         model.eval()

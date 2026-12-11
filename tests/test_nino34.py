@@ -33,11 +33,13 @@ def monthly_sst():
                                 "longitude": [-170., -140., -120., -90.]}, name="sst")
 
 
-@pytest.mark.parametrize("east", [False, True])
-def test_region_mask_and_training_climatology(east):
+@pytest.mark.parametrize("longitude", ["signed", "east", "uint8"])
+def test_region_mask_and_training_climatology(longitude):
     sst = monthly_sst()
-    if east:
+    if longitude == "east":
         sst = sst.assign_coords(longitude=sst.longitude % 360)
+    elif longitude == "uint8":
+        sst = sst.assign_coords(longitude=np.array([190, 220, 240, 250], dtype="uint8"))
     sst = xt.DataArray.from_xarray(sst)
     climatology = sst.groupby("time.month").mean("time")
     anom = sst.groupby("time.month") - climatology
@@ -47,6 +49,25 @@ def test_region_mask_and_training_climatology(east):
     np.testing.assert_allclose(weights.data, [[0, c, c, 0], [1, 1, 1, 0], [0, 0, 0, 0]])
     obs = observed_index(anom + 3, weights)
     assert abs(obs.mean().item() - 3) < 1e-6
+
+
+@pytest.mark.parametrize("case", ["outside", "masked"])
+def test_index_reports_coverage_before_training(case, tmp_path, monkeypatch, capsys):
+    sst = monthly_sst()
+    if case == "outside":
+        sst = sst.assign_coords(longitude=[130., 140., 150., 160.])
+        message = r"No grid-cell centers.*longitude 130\.\.160"
+    else:
+        # A gap in even one training month removes each affected cell from the decoder.
+        sst.values[0, :2, :3] = np.nan
+        message = "6 grid-cell centers, but 0 have finite SST"
+    path = tmp_path / "pacific.nc"
+    sst.to_netcdf(path)
+    script = Path(__file__).resolve().parents[1] / "scripts" / "main.py"
+    monkeypatch.setattr(sys, "argv", [str(script), "--sst-file", str(path), "--one-step-epochs", "1"])
+    with pytest.raises(ValueError, match=message):
+        runpy.run_path(str(script), run_name="__main__")
+    assert "One-step epoch" not in capsys.readouterr().out
 
 
 def test_360_month_finetuning_and_checkpoint(tmp_path, monkeypatch):
