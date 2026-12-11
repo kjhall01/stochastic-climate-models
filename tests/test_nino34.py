@@ -33,11 +33,13 @@ def monthly_sst():
                                 "longitude": [-170., -140., -120., -90.]}, name="sst")
 
 
-@pytest.mark.parametrize("east", [False, True])
-def test_region_mask_and_training_climatology(east):
+@pytest.mark.parametrize("longitude", ["signed", "east", "uint8"])
+def test_region_mask_and_training_climatology(longitude):
     sst = monthly_sst()
-    if east:
+    if longitude == "east":
         sst = sst.assign_coords(longitude=sst.longitude % 360)
+    elif longitude == "uint8":
+        sst = sst.assign_coords(longitude=np.array([190, 220, 240, 250], dtype="uint8"))
     sst = xt.DataArray.from_xarray(sst)
     climatology = sst.groupby("time.month").mean("time")
     anom = sst.groupby("time.month") - climatology
@@ -49,18 +51,39 @@ def test_region_mask_and_training_climatology(east):
     assert abs(obs.mean().item() - 3) < 1e-6
 
 
+@pytest.mark.parametrize("case", ["outside", "masked"])
+def test_index_reports_coverage_before_training(case, tmp_path, monkeypatch, capsys):
+    sst = monthly_sst()
+    if case == "outside":
+        sst = sst.assign_coords(longitude=[130., 140., 150., 160.])
+        message = r"No grid-cell centers.*longitude 130\.\.160"
+    else:
+        # A gap in even one training month removes each affected cell from the decoder.
+        sst.values[0, :2, :3] = np.nan
+        message = "6 grid-cell centers, but 0 have finite SST"
+    path = tmp_path / "pacific.nc"
+    sst.to_netcdf(path)
+    script = Path(__file__).resolve().parents[1] / "scripts" / "main.py"
+    monkeypatch.setattr(sys, "argv", [str(script), "--sst-file", str(path), "--one-step-epochs", "1"])
+    with pytest.raises(ValueError, match=message):
+        runpy.run_path(str(script), run_name="__main__")
+    assert "One-step epoch" not in capsys.readouterr().out
+
+
 def test_360_month_finetuning_and_checkpoint(tmp_path, monkeypatch):
     path = str(tmp_path / "sst.nc")
     monthly_sst().to_netcdf(path)
-    states, forecasts, factors = [], [], []
+    states, forecasts, factors, fixed_starts = [], [], [], []
     rollout = NeuralStochasticClimateModel.rollout
 
     def capture(model, x, steps, **kwargs):
         assert steps == 360 and kwargs["return_fields"] is False
+        assert (x.coords["time"].dt.year.values <= 2014).all()
         result = rollout(model, x, steps, **kwargs)
         index = result["indices"]["nino34"]
         assert index.shape == (3, 361)
         if not torch.is_grad_enabled():
+            fixed_starts.append(x.coords["time"].values.copy())
             states.append([p.detach().clone() for p in model.predictor.parameters()])
             forecasts.append(index.isel(lead=slice(1, None)))
             factors.append(model.kick_factor.clone())
@@ -74,9 +97,12 @@ def test_360_month_finetuning_and_checkpoint(tmp_path, monkeypatch):
     model = run["model"]
     assert isinstance(run["pca"], PCA)
     assert len(run["train_losses"]) == 1 and len(run["train_w1"]) == 2
-    # Fixed validation noise makes the one-step checkpoint comparable to later epochs.
-    scores = [wasserstein_1d(forecast, run["val_index"]).item() for forecast in forecasts]
-    assert scores == pytest.approx([run["baseline_w1"], *run["val_w1"]])
+    for starts in fixed_starts[1:]:
+        np.testing.assert_array_equal(starts, fixed_starts[0])
+    target = run["train_index"]
+    np.testing.assert_array_equal(target.coords["time"].values, run["train_sst"].coords["time"].values)
+    scores = [wasserstein_1d(forecast, target).item() for forecast in forecasts]
+    assert scores == pytest.approx([run["baseline_w1"], *run["calibration_w1"]])
     best = int(np.argmin(scores))
     assert run["best_rollout_epoch"] == best
     assert any(not torch.equal(a, b) for a, b in zip(states[0], states[1]))

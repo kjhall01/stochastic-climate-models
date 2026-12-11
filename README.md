@@ -13,7 +13,7 @@ You can also override the data path and epoch counts from the command line. Use 
 python -i scripts/main.py --sst-file /path/to/monthly_sst.nc
 ```
 
-The script fits the monthly climatology and an independent `asnn.PCA` on training SST. It projects both periods onto those EOFs and uses the training PC scale throughout. The first training loop fits the one-month predictor by MSE and restores the best validation weights before estimating residual kick covariance. The second loop fine-tunes the predictor using the empirical Wasserstein-1 distance between observed monthly Niño3.4 anomalies and eight 30-year stochastic rollouts. The validation ensemble reuses the same initial states and noise and includes the one-step checkpoint as a candidate.
+The script fits the monthly climatology and an independent `asnn.PCA` on training SST. It projects both periods onto those EOFs and uses the training PC scale throughout. The first training loop fits the one-month predictor by MSE and restores the best validation weights before estimating residual kick covariance. The second loop fine-tunes the predictor using the empirical Wasserstein-1 distance between the 1940–2014 training distribution of monthly Niño3.4 anomalies (with the default split) and eight 30-year stochastic rollouts. Each update samples new starts and kicks. To select a checkpoint, the script scores the same training target using fixed training-period initial states and noise. This in-sample calibration score also covers the original one-step checkpoint. The later period is used for one-step forecast validation.
 
 ## Working with the fitted model
 
