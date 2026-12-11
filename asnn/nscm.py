@@ -1,26 +1,19 @@
-from contextlib import ExitStack
-from copy import deepcopy
 from dataclasses import dataclass
-from datetime import datetime
 
 import numpy as np
 import torch
 import xtorch as xt
 from torch import nn
-from torch.optim import AdamW
-from torch.utils.data import DataLoader
 
 from .arrays import as_field, tensor
-from .data import TimeWindowDataset
 from .nn import NN
-from .pca import PCA
 
 
 @dataclass(frozen=True)
 class Field:
     name: str
-    path: str
-    n_pcs: int
+    path: str = ""
+    n_pcs: int = 5
 
 
 @dataclass
@@ -107,9 +100,6 @@ class NeuralStochasticClimateModel(nn.Module):
         if any(field.n_pcs < 1 for field in self.fields):
             raise ValueError("Each field must retain at least one PC")
 
-        self.pcas = nn.ModuleDict({f.name: PCA(f.n_pcs) for f in self.fields})
-        self.climatologies = {}
-
         self.pc_slices = {}
         start = 0
         for field in self.fields:
@@ -143,170 +133,65 @@ class NeuralStochasticClimateModel(nn.Module):
     def _pc_vector(self, values):
         return xt.DataArray(values.reshape(-1), "pc", {"pc": self.pc_labels})
 
-    def _project(self, data, *, fit=False):
-        """Project each field onto its own EOFs and concatenate its PC scores."""
-        if hasattr(data, "dims") and not hasattr(data, "data_vars"):
-            if len(self.fields) != 1:
-                raise ValueError("For multiple fields, pass a dict or Dataset keyed by name")
-            data = {self.fields[0].name: data}
-
+    def join_pcs(self, scores):
+        """Join externally projected [time, mode] fields into the configured [time, pc] state."""
         blocks = []
-        reference_time = None
-        native = isinstance(data[self.fields[0].name], xt.DataArray)
-        param = next(self.predictor.parameters())
         for field in self.fields:
-            da = as_field(data[field.name])
-            time = da.coords["time"]
+            block = as_field(scores[field.name]).transpose("time", "mode")
+            if block.coords["mode"].values.tolist() != list(range(1, field.n_pcs + 1)):
+                raise ValueError(f"{field.name}: expected ordered modes 1 through {field.n_pcs}")
+            time = block.coords["time"]
             months = (12 * time.dt.year + time.dt.month).values
-            if reference_time is None:
+            if not blocks:
                 if (np.diff(months) != 1).any():
                     raise ValueError("Expected one observation per consecutive calendar month")
-                reference_time = time
-                reference_months = months
+                reference_months, reference_time = months, time
             elif not np.array_equal(months, reference_months):
                 raise ValueError(f"{field.name} covers different months from {self.fields[0].name}")
+            blocks.append(xt.DataArray(
+                block.data.to(next(self.predictor.parameters())), ("time", "pc"),
+                {"time": reference_time, "pc": self.pc_labels[self.pc_slices[field.name]]},
+            ))
+        return blocks[0] if len(blocks) == 1 else xt.concat(blocks, dim="pc")
 
-            pca = self.pcas[field.name]
-            groups = da.groupby("time.month")
-            if fit:
-                self.climatologies[field.name] = groups.mean("time").detach()
-            anomalies = groups - self.climatologies[field.name].to(da.device)
-            if fit:
-                pca.fit(anomalies)
-            scores = pca.transform(anomalies).to(param)
-            # Different fields can timestamp the same calendar month on different days.
-            block = xt.DataArray(scores.data, ("time", "pc"),
-                                 {"time": reference_time, "pc": self.pc_labels[self.pc_slices[field.name]]})
-            if fit:
-                block = block.detach()
-                self.decoders[field.name] = FieldDecoder(block, anomalies)
-            blocks.append(block)
-        result = xt.concat(blocks, dim="pc") if len(blocks) > 1 else blocks[0]
-        return result, native
-
-    def _standardize(self, pcs, native):
-        scaled = (pcs - self._pc_vector(self.pc_mean)) / self._pc_vector(self.pc_std)
-        return scaled if native else scaled.data
-
-    def fit_preprocessing(self, train):
-        """Fit on training months. Native fields return standardized [time, pc] arrays."""
-        pcs, native = self._project(train, fit=True)
-        self.pc_mean = pcs.mean("time", skipna=False).data.unsqueeze(0)
-        self.pc_std = pcs.std("time", ddof=1, skipna=False).data.unsqueeze(0)
-        if not (torch.isfinite(self.pc_std) & (self.pc_std > 0)).all():
+    @torch.no_grad()
+    def fit_pc_scaling(self, train_pcs):
+        """Fit scaling and field weights on joint training scores, then standardize them."""
+        if isinstance(train_pcs, xt.DataArray):
+            train_pcs = self._order_pcs(train_pcs).transpose("time", "pc")
+        values = tensor(train_pcs)
+        if values.ndim != 2 or values.shape[1] != len(self.pc_labels) or len(values) < 2:
+            raise ValueError("Expected at least two months of joint training PCs")
+        if isinstance(train_pcs, xt.DataArray):
+            mean = train_pcs.mean("time", skipna=False).data.unsqueeze(0)
+            std = train_pcs.std("time", ddof=1, skipna=False).data.unsqueeze(0)
+        else:
+            mean = values.mean(dim=0, keepdim=True)
+            std = values.std(dim=0, keepdim=True)
+        if not (torch.isfinite(std) & (std > 0)).all():
             raise ValueError("Each retained training PC needs a finite, positive standard deviation")
+        self.pc_mean, self.pc_std = mean, std
         blocks = []
         for field in self.fields:
-            variance = self.pc_std[0, self.pc_slices[field.name]].square()
+            variance = std[0, self.pc_slices[field.name]].square()
             blocks.append(variance / variance.sum())
         self.pc_weights = torch.cat(blocks) / len(blocks)
         self.error_cov = self.kick_factor = None
-        return self._standardize(pcs, native)
+        return self.standardize(train_pcs)
 
-    def transform(self, data):
-        """Apply the fitted transforms. Native inputs preserve the gradient to field values."""
+    def standardize(self, pcs):
+        """Apply the fitted training scale to externally projected joint PCs."""
         if self.pc_std is None:
-            raise RuntimeError("Call fit_preprocessing or fit_one_step first")
-        return self._standardize(*self._project(data))
+            raise RuntimeError("Call fit_pc_scaling with training scores first")
+        if isinstance(pcs, xt.DataArray):
+            return (pcs - self._pc_vector(self.pc_mean)) / self._pc_vector(self.pc_std)
+        return (pcs - self.pc_mean[0]) / self.pc_std[0]
 
     def weighted_mse(self, prediction, target):
         if isinstance(prediction, xt.DataArray):
             return ((prediction - target).square() * self._pc_vector(self.pc_weights)).sum(
                 "pc", skipna=False).mean(skipna=False)
         return ((prediction - target).square() * self.pc_weights).sum(dim=-1).mean()
-
-    def _epoch(self, loader, optimizer=None, loss_fn=None):
-        training = optimizer is not None
-        self.train(training)
-
-        if training:
-            optimizer.zero_grad()
-
-        loss_fn = self.weighted_mse if loss_fn is None else loss_fn
-        epoch_mse = 0.0
-        with torch.set_grad_enabled(training):
-            for t0, t1 in loader:
-                mse = loss_fn(self(t0), t1)
-                batch_fraction = len(t0) / len(loader.dataset)
-
-                if training:
-                    (batch_fraction * mse).backward()
-
-                epoch_mse += batch_fraction * mse.item()
-
-        if training:
-            optimizer.step()
-
-        return epoch_mse
-
-    def fit_one_step(self, epochs=3000, lr=1e-4, wd=1e-4, batch_size=16):
-        """Fit the one-month predictor and restore the best validation checkpoint."""
-        if epochs < 1:
-            raise ValueError("epochs must be at least 1")
-
-        with ExitStack() as stack:
-            datasets = {
-                path: stack.enter_context(xt.open_dataset(path))
-                for path in {field.path for field in self.fields}
-            }
-            train_data, val_data = {}, {}
-            for field in self.fields:
-                ds = datasets[field.path]
-                with ds.sel(time=slice(None, self.config.train_end)) as subset:
-                    train_data[field.name] = subset[field.name]
-                with ds.sel(time=slice(self.config.val_start, None)) as subset:
-                    val_data[field.name] = subset[field.name]
-
-            if any(
-                da.sizes["time"] < 2
-                for period in (train_data, val_data)
-                for da in period.values()
-            ):
-                raise ValueError("Each field needs at least two months in each period")
-
-            train = self.fit_preprocessing(train_data)
-            val = self.transform(val_data)
-
-        return self.fit_one_step_pcs(train, val, epochs=epochs, lr=lr, wd=wd, batch_size=batch_size)
-
-    def fit_one_step_pcs(self, train, val, *, epochs=3000, lr=1e-4, wd=1e-4,
-                         batch_size=16, loss_fn=None):
-        """Fit on preprocessed PCs, select on validation, and fit the stochastic kicks."""
-        if epochs < 1:
-            raise ValueError("epochs must be at least 1")
-        if isinstance(train, xt.DataArray):
-            train = self._order_pcs(train).transpose("time", "pc")
-        if isinstance(val, xt.DataArray):
-            val = self._order_pcs(val).transpose("time", "pc")
-        train_loader = DataLoader(TimeWindowDataset(train, 1), batch_size, shuffle=True)
-        val_loader = DataLoader(TimeWindowDataset(val, 1), batch_size)
-        optimizer = AdamW(self.predictor.parameters(), lr=lr, weight_decay=wd)
-
-        self.train_losses, self.val_losses = [], []
-        self.best_val_loss, self.best_epoch = float("inf"), None
-        best_state = None
-
-        for epoch in range(1, epochs + 1):
-            train_loss = self._epoch(train_loader, optimizer, loss_fn)
-            val_loss = self._epoch(val_loader, loss_fn=loss_fn)
-            self.train_losses.append(train_loss)
-            self.val_losses.append(val_loss)
-
-            if val_loss < self.best_val_loss:
-                self.best_val_loss, self.best_epoch = val_loss, epoch
-                best_state = deepcopy(self.predictor.state_dict())
-
-            print(
-                f"{datetime.now()} | Epoch {epoch} | "
-                f"train mse: {train_loss:.4f} | val mse: {val_loss:.4f}"
-            )
-
-        if best_state is None:
-            raise RuntimeError("Training finished without a validation checkpoint")
-
-        self.predictor.load_state_dict(best_state)
-        self.fit_error_covariance(train)
-        return self
 
     @torch.no_grad()
     def fit_error_covariance(self, pcs, months=None):
@@ -394,7 +279,7 @@ class NeuralStochasticClimateModel(nn.Module):
         if steps < 0:
             raise ValueError("steps must be nonnegative")
         if self.pc_std is None:
-            raise RuntimeError("Fit the model before calling rollout")
+            raise RuntimeError("Call fit_pc_scaling before calling rollout")
         labeled = isinstance(x0, xt.DataArray)
         if labeled:
             x0 = self._order_pcs(x0)
@@ -429,9 +314,10 @@ class NeuralStochasticClimateModel(nn.Module):
             else:
                 raw = pcs * self.pc_std[0] + self.pc_mean[0]
             if return_fields:
-                for name, sl in self.pc_slices.items():
+                for name, decoder in self.decoders.items():
+                    sl = self.pc_slices[name]
                     block = raw.isel(pc=sl) if labeled else raw[..., sl]
-                    fields[name] = self.decoders[name](block)
+                    fields[name] = decoder(block)
             for index_name, (name, weights) in (indices or {}).items():
                 sl = self.pc_slices[name]
                 block = raw.isel(pc=sl) if labeled else raw[..., sl]
