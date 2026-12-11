@@ -1,15 +1,16 @@
 from copy import deepcopy
 from math import isfinite
 
-import numpy as np
 import torch
 import xtorch as xt
+
+from .arrays import as_field, tensor
 
 
 def wasserstein_1d(sample, reference):
     """Exact W1 between two equally weighted empirical distributions of any sizes."""
-    x = sample.flatten().sort().values
-    y = reference.flatten().sort().values
+    x = tensor(sample).flatten().sort().values
+    y = tensor(reference).flatten().sort().values
     n, m = x.numel(), y.numel()
     if not n or not m:
         raise ValueError("Both distributions need at least one value")
@@ -21,32 +22,34 @@ def wasserstein_1d(sample, reference):
     left = edges[:-1]
     difference = x[left // m] - y[left // n]
     mass = edges.diff().to(torch.promote_types(x.dtype, torch.float32)) / (n * m)
-    return (difference.abs() * mass).sum()
+    loss = (difference.abs() * mass).sum()
+    return xt.DataArray(loss, (), name="nino34_w1") if isinstance(sample, xt.DataArray) else loss
 
 
 def nino34_weights(decoder):
     """Cosine-latitude weights on valid SST cells in 5°S–5°N, 170°W–120°W."""
-    lat = decoder.grid["latitude"]
-    lon = decoder.grid["longitude"] % 360
-    # Keep the original longitude labels, including on grids labeled in °W.
-    weights = (np.cos(np.deg2rad(lat)) * (abs(lat) <= 5) *
-               ((lon >= 190) & (lon <= 240))).transpose(*decoder.dims)
-    valid = np.zeros(decoder.shape, dtype=bool)
-    valid.flat[decoder.cells.cpu().numpy()] = True
-    weights = weights.where(valid, 0)
-    if not (weights > 0).any().item():
+    valid = decoder.valid_mask()
+    # Geographic coordinates are static. Build the small mask on CPU, then move it once.
+    lat = xt.DataArray.from_xarray(valid.coords["latitude"])
+    lon = xt.DataArray.from_xarray(valid.coords["longitude"]) % 360
+    box = (abs(lat) <= 5) & (lon >= 190) & (lon <= 240)
+    area = torch.cos(torch.deg2rad(lat)).where(box, 0).to(decoder.basis)
+    weights = area.where(valid, 0).transpose(*decoder.dims)
+    if not (weights.data > 0).any():
         raise ValueError("No valid SST cells in the Niño3.4 region")
     return weights
 
 
 def observed_index(sst, climatology, weights):
-    """Monthly observed Niño3.4 anomalies relative to the fitted training climatology."""
-    box = weights.where(weights > 0, drop=True).fillna(0)
-    region = {dim: box[dim] for dim in box.dims}
-    regional_sst = xt.DataArray.from_xarray(sst.sel(region))
-    clim = xt.DataArray.from_xarray(climatology.sel(region))
-    anomalies = regional_sst.groupby("time.month") - clim
-    return anomalies.weighted(xt.DataArray.from_xarray(box)).mean(box.dims)
+    """Regional anomaly relative to the training climatology, in observed SST units."""
+    sst, climatology, weights = map(as_field, (sst, climatology, weights))
+    # Subset before broadcasting the monthly climatology across the time record.
+    box = weights.isel(latitude=weights.sum("longitude") > 0,
+                       longitude=weights.sum("latitude") > 0)
+    region = {d: box.coords[d].to_index() for d in box.dims}
+    regional = sst.sel(region)
+    anomalies = regional.groupby("time.month") - climatology.sel(region).to(sst.device)
+    return anomalies.weighted(box.to(sst.device)).mean(box.dims).rename("nino34")
 
 
 def fit_nino34_distribution(model, train_pcs, train_sst, val_pcs, val_sst, *,
@@ -67,13 +70,21 @@ def fit_nino34_distribution(model, train_pcs, train_sst, val_pcs, val_sst, *,
     indices = {"nino34": (sst_field, weights)}
 
     def prepare(pcs, sst):
-        if len(pcs) != sst.sizes["time"] or not len(pcs):
+        sst = as_field(sst)
+        if isinstance(pcs, xt.DataArray):
+            pcs = model._order_pcs(pcs).transpose("time", "pc")
+            pc_time, sst_time = pcs.coords["time"], sst.coords["time"]
+            pc_months = 12 * pc_time.dt.year.values + pc_time.dt.month.values
+            sst_months = 12 * sst_time.dt.year.values + sst_time.dt.month.values
+            if pc_months.shape != sst_months.shape or (pc_months != sst_months).any():
+                raise ValueError("Initial PC states and observed SST must cover the same months")
+        if pcs.shape[0] != sst.sizes["time"] or not pcs.shape[0]:
             raise ValueError("Pass one initial PC state per observed month")
         obs = observed_index(sst, model.climatologies[sst_field], weights)
-        target = obs.data.to(pcs)
-        if not torch.isfinite(target).all() or not torch.isfinite(pcs).all():
+        target = obs.to(tensor(pcs)).detach()
+        if not torch.isfinite(target.data).all() or not torch.isfinite(tensor(pcs)).all():
             raise ValueError("Each month needs finite PCs and an observed Niño3.4 index")
-        months = torch.as_tensor(sst.time.dt.month.values, device=pcs.device)
+        months = torch.as_tensor(sst.coords["time"].dt.month.values, device=pcs.device)
         return pcs.detach(), months, target
 
     train = prepare(train_pcs, train_sst)
@@ -86,12 +97,18 @@ def fit_nino34_distribution(model, train_pcs, train_sst, val_pcs, val_sst, *,
             return torch.randint(high, size, device=pcs.device, generator=generator)
 
         # A common start month also supports month-specific kick covariances.
-        start_month = months[draw(len(pcs), ())]
+        start_month = months[draw(pcs.shape[0], ())]
         eligible = torch.where(months == start_month)[0]
-        starts = pcs[eligible[draw(len(eligible), (members,))]]
+        chosen = eligible[draw(len(eligible), (members,))]
+        if isinstance(pcs, xt.DataArray):
+            starts = pcs.isel(time=xt.DataArray(chosen, "member"))
+        else:
+            starts = pcs[chosen]
         result = model.rollout(starts, steps, start_month=int(start_month),
                                indices=indices, return_fields=False, generator=generator)
-        return wasserstein_1d(result["indices"]["nino34"][:, 1:], target)
+        index = result["indices"]["nino34"]
+        forecast = index.isel(lead=slice(1, None)) if isinstance(index, xt.DataArray) else index[:, 1:]
+        return wasserstein_1d(forecast, target)
 
     @torch.no_grad()
     def validate():

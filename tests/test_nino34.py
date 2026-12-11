@@ -36,7 +36,7 @@ def test_region_mask_and_training_climatology(east):
     model.fit_preprocessing(sst)
     weights = nino34_weights(model.decoders["sst"])
     c = np.cos(np.deg2rad(5.))
-    np.testing.assert_allclose(weights, [[0, c, c, 0], [1, 1, 1, 0], [0, 0, 0, 0]])
+    np.testing.assert_allclose(weights.data, [[0, c, c, 0], [1, 1, 1, 0], [0, 0, 0, 0]])
     climatology = model.climatologies["sst"]
     obs = observed_index(sst + 3, climatology, weights)
     assert abs(obs.mean().item() - 3) < 1e-6

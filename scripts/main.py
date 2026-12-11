@@ -1,7 +1,7 @@
 import argparse
 
 import torch
-import xarray as xr
+import xtorch as xt
 
 from asnn.nino34 import fit_nino34_distribution
 from asnn.nscm import Field, NSCMConfig, NeuralStochasticClimateModel
@@ -14,9 +14,11 @@ def train(sst_file=DEFAULT_SST, *, one_step_epochs=3000, rollout_epochs=100,
           members=8, rollout_lr=1e-5):
     cfg = NSCMConfig(fields=(Field("sst", sst_file, 5),))
     model = NeuralStochasticClimateModel(cfg)
-    with xr.open_dataset(sst_file) as ds:
-        train_sst = ds.sst.sel(time=slice(None, cfg.train_end))
-        val_sst = ds.sst.sel(time=slice(cfg.val_start, None))
+    with xt.open_dataset(sst_file) as ds:
+        with ds.sel(time=slice(None, cfg.train_end)) as subset:
+            train_sst = subset.sst
+        with ds.sel(time=slice(cfg.val_start, None)) as subset:
+            val_sst = subset.sst
         train_pcs = model.fit_preprocessing(train_sst)
         val_pcs = model.transform(val_sst)
 
