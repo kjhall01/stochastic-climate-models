@@ -73,15 +73,17 @@ def test_index_reports_coverage_before_training(case, tmp_path, monkeypatch, cap
 def test_360_month_finetuning_and_checkpoint(tmp_path, monkeypatch):
     path = str(tmp_path / "sst.nc")
     monthly_sst().to_netcdf(path)
-    states, forecasts, factors = [], [], []
+    states, forecasts, factors, fixed_starts = [], [], [], []
     rollout = NeuralStochasticClimateModel.rollout
 
     def capture(model, x, steps, **kwargs):
         assert steps == 360 and kwargs["return_fields"] is False
+        assert (x.coords["time"].dt.year.values <= 2014).all()
         result = rollout(model, x, steps, **kwargs)
         index = result["indices"]["nino34"]
         assert index.shape == (3, 361)
         if not torch.is_grad_enabled():
+            fixed_starts.append(x.coords["time"].values.copy())
             states.append([p.detach().clone() for p in model.predictor.parameters()])
             forecasts.append(index.isel(lead=slice(1, None)))
             factors.append(model.kick_factor.clone())
@@ -95,9 +97,12 @@ def test_360_month_finetuning_and_checkpoint(tmp_path, monkeypatch):
     model = run["model"]
     assert isinstance(run["pca"], PCA)
     assert len(run["train_losses"]) == 1 and len(run["train_w1"]) == 2
-    # Fixed validation noise makes the one-step checkpoint comparable to later epochs.
-    scores = [wasserstein_1d(forecast, run["val_index"]).item() for forecast in forecasts]
-    assert scores == pytest.approx([run["baseline_w1"], *run["val_w1"]])
+    for starts in fixed_starts[1:]:
+        np.testing.assert_array_equal(starts, fixed_starts[0])
+    target = run["train_index"]
+    np.testing.assert_array_equal(target.coords["time"].values, run["train_sst"].coords["time"].values)
+    scores = [wasserstein_1d(forecast, target).item() for forecast in forecasts]
+    assert scores == pytest.approx([run["baseline_w1"], *run["calibration_w1"]])
     best = int(np.argmin(scores))
     assert run["best_rollout_epoch"] == best
     assert any(not torch.equal(a, b) for a, b in zip(states[0], states[1]))

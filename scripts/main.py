@@ -23,7 +23,7 @@ ROLLOUT_MONTHS = 30 * 12
 ROLLOUT_EPOCHS = 100
 ROLLOUT_MEMBERS = 8
 ROLLOUT_LR = 1e-5
-VALIDATION_SEED = 31415
+CALIBRATION_SEED = 31415
 
 
 def wasserstein_1d(sample, reference):
@@ -155,10 +155,10 @@ if __name__ == "__main__":
     # Check the index coverage before spending time on one-step training.
     weights = nino34_weights(model.decoders["sst"])
     train_index = observed_index(train_anom, weights).to(train_pcs.data)
-    val_index = observed_index(val_anom, weights).to(val_pcs.data)
-    for array in (train_pcs, val_pcs, train_index, val_index):
-        if not torch.isfinite(array.data).all():
-            raise ValueError("Each month needs finite PCs and an observed Niño3.4 index")
+    if not torch.isfinite(train_index.data).all():
+        raise ValueError("Each training month needs an observed Niño3.4 index")
+    if not (torch.isfinite(train_pcs.data).all() and torch.isfinite(val_pcs.data).all()):
+        raise ValueError("Each month needs finite PCs for one-step training and validation")
 
     # Stage 1. Fit the one-month predictor and keep its best validation weights in memory.
     train_loader = DataLoader(TimeWindowDataset(train_pcs, 1), batch_size=BATCH_SIZE, shuffle=True)
@@ -181,18 +181,19 @@ if __name__ == "__main__":
 
     # Stage 2. Keep the kicks fixed and fine-tune the predictor on 30-year Niño3.4 distributions.
     @torch.no_grad()
-    def validation_w1():
+    def fixed_ensemble_w1():
+        """Score each checkpoint on the same training starts, kicks, and observed distribution."""
         model.eval()
-        rng = torch.Generator(device=val_pcs.device).manual_seed(VALIDATION_SEED)
-        return rollout_w1(model, val_pcs, val_index, weights, ROLLOUT_MONTHS, args.members, rng).item()
+        rng = torch.Generator(device=train_pcs.device).manual_seed(CALIBRATION_SEED)
+        return rollout_w1(model, train_pcs, train_index, weights, ROLLOUT_MONTHS, args.members, rng).item()
 
     optimizer = torch.optim.Adam(model.predictor.parameters(), lr=args.rollout_lr)
-    baseline_w1 = best_w1 = validation_w1()
+    baseline_w1 = best_w1 = fixed_ensemble_w1()
     if not isfinite(best_w1):
         raise RuntimeError("The one-step checkpoint produced a nonfinite rollout")
     best_rollout_epoch, best_rollout_state = 0, best_one_step_state
-    train_w1, val_w1 = [], []
-    print(f"One-step checkpoint | validation Niño3.4 W1 {baseline_w1:.5f}")
+    train_w1, calibration_w1 = [], []
+    print(f"One-step checkpoint | fixed-ensemble calibration W1 {baseline_w1:.5f}")
     try:
         for epoch in range(1, args.rollout_epochs + 1):
             model.train()
@@ -203,14 +204,14 @@ if __name__ == "__main__":
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.predictor.parameters(), 1.0, error_if_nonfinite=True)
             optimizer.step()
-            score = validation_w1()
+            score = fixed_ensemble_w1()
             train_w1.append(loss.item())
-            val_w1.append(score)
+            calibration_w1.append(score)
             if score < best_w1:
                 best_w1, best_rollout_epoch = score, epoch
                 best_rollout_state = deepcopy(model.predictor.state_dict())
-            print(f"Rollout epoch {epoch} | train Niño3.4 W1 {loss.item():.4f} | val {score:.4f}")
+            print(f"Rollout epoch {epoch} | sampled Niño3.4 W1 {loss.item():.4f} | fixed-ensemble calibration W1 {score:.4f}")
     finally:
         model.predictor.load_state_dict(best_rollout_state)
         model.eval()
-    print(f"Restored rollout epoch {best_rollout_epoch} | validation Niño3.4 W1 {best_w1:.5f}")
+    print(f"Restored rollout epoch {best_rollout_epoch} | fixed-ensemble calibration W1 {best_w1:.5f}")
